@@ -1,0 +1,23 @@
+[Unit]
+Description=Townhaus Motor phone controls
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+User=townhaus-pairing
+SupplementaryGroups=dialout
+RuntimeDirectory=townhaus-pairing
+RuntimeDirectoryMode=0700
+StateDirectory=townhaus-pairing
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -B /opt/townhaus-pairing/pairing.py
+Restart=on-failure
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

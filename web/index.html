@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Townhaus Motor · Drive recorder</title>
+<style>
+  body {background:#f4f6f5;color:#172d32;font:17px/1.45 system-ui,sans-serif;margin:0}
+  main {max-width:430px;margin:4vh auto;padding:0 22px}
+  header {font-weight:700;color:#12665e;font-size:15px}
+  h1 {font-size:32px;letter-spacing:-1px;margin:12px 0}
+  section {background:white;padding:20px;border-radius:18px;border:1px solid #dae3df}
+  button,input {width:100%;box-sizing:border-box;font:inherit;padding:14px;border-radius:12px;margin:6px 0}
+  button {font-weight:650;border:0;background:#12665e;color:white;cursor:pointer}
+  button:disabled {opacity:.55}
+  input {border:1px solid #bacbc6}
+  small {display:block;font-size:14px;font-weight:400}
+  #status {min-height:2.9em;margin-bottom:0}
+  #saved {overflow-wrap:anywhere}
+  #devices button {background:#e3f1eb;color:#10483e}
+  #stop {background:#98362e}
+  #shutdown, #download {color:#244645;background:#e3eeeb}
+  #shutdown {color:#8c372e;background:transparent}
+  #drive {font-weight:650;margin-bottom:12px}
+  details {margin-top:16px;border-top:1px solid #dae3df;padding-top:16px}
+  summary {cursor:pointer;font-weight:600;margin-bottom:12px}
+  #saved {font-size:15px}
+</style>
+<main>
+  <header>Townhaus Motor</header>
+  <h1>Drive recorder</h1>
+  <section>
+    <form id="login" hidden>
+      <label for="key">Setup key</label>
+      <input type="password" id="key" autocapitalize="off" autocomplete="off" required>
+      <button>Unlock</button>
+    </form>
+    <div id="controls" hidden>
+      <div id="drive" aria-live="polite"></div>
+      <button id="start">Start drive</button>
+      <button id="stop" hidden>Stop and save</button>
+      <button id="download" hidden>Download last drive</button>
+      <details id="setup">
+        <summary>Bluetooth setup</summary>
+        <p>Park with the ignition on and disconnect BimmerLink.</p>
+        <div id="saved"></div>
+        <button id="rpm" hidden>Check engine RPM</button>
+        <button id="scan">Scan for vLinker</button>
+        <div id="devices"></div>
+      </details>
+      <button id="shutdown">Shut down Pi</button>
+    </div>
+    <p id="status" role="status"></p>
+  </section>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const statusLine = byId('status');
+let busy = false;
+let active = false;
+let adapter = null;
+let lastFile = null;
+let token = location.hash.slice(1) || sessionStorage.getItem('setupKey');
+if (location.hash) history.replaceState(null, '', '/');
+function showAdapter(saved) {
+  adapter = saved;
+  byId('rpm').hidden = !adapter;
+  byId('saved').textContent = adapter ? 'Saved adapter · ' + adapter.address + ' · Channel ' + adapter.channel : '';
+}
+function showDrive(drive) {
+  active = drive.active;
+  lastFile = drive.file;
+  byId('start').hidden = active;
+  byId('start').textContent = adapter ? 'Start drive' : 'Start GPS-only drive';
+  byId('stop').hidden = !active;
+  byId('download').hidden = active || !lastFile;
+  byId('setup').hidden = active;
+  const elapsed = Math.floor((drive.seconds || 0) / 60) + ':' + String((drive.seconds || 0) % 60).padStart(2, '0');
+  let label = active ? 'Recording' : lastFile ? (drive.complete ? 'Last drive saved' : 'Last drive interrupted') : 'Ready';
+  if (lastFile) label += ' · ' + elapsed;
+  if (active) {
+    label += '\nGPS: ' + (drive.gps_error || drive.gps || 'Waiting');
+    if (adapter) label += '\nOBD: ' + (drive.obd_error || (drive.rpm != null ? drive.rpm + ' RPM' : 'Waiting'));
+  }
+  byId('drive').style.whiteSpace = 'pre-line';
+  byId('drive').textContent = label;
+}
+async function request(path, message, data = {}) {
+  if (busy) return;
+  busy = true;
+  if (message) statusLine.textContent = message;
+  const buttons = document.querySelectorAll('button');
+  buttons.forEach(button => button.disabled = true);
+  try {
+    const response = await fetch('/' + path, {
+      method: 'POST', headers: {Authorization: token, 'Content-Type': 'application/json'},
+      body: JSON.stringify(data)
+    });
+    if (response.status === 403) {
+      sessionStorage.removeItem('setupKey');
+      byId('login').hidden = false;
+      byId('controls').hidden = true;
+      statusLine.textContent = 'Check your setup key and try again.';
+      return;
+    }
+    if (path === 'download' && response.headers.get('Content-Type') === 'application/x-ndjson') {
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = lastFile;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      statusLine.textContent = 'Download requested.';
+      return;
+    }
+    const result = await response.json();
+    if (result.error) throw new Error(result.error);
+    sessionStorage.setItem('setupKey', token);
+    byId('login').hidden = true;
+    byId('controls').hidden = false;
+    if (result.shutdown) {
+      active = false;
+      byId('controls').hidden = true;
+      statusLine.textContent = 'Shutting down. Wait for the green LED to go out before unplugging power.';
+    } else if (path === 'scan') {
+      byId('devices').replaceChildren();
+      for (const [address, name] of Object.entries(result.devices)) {
+        const button = document.createElement('button');
+        button.textContent = 'Pair ' + name;
+        const detail = document.createElement('small');
+        detail.textContent = address;
+        button.append(detail);
+        button.onclick = () => request('pair', 'Pairing and finding the serial channel…', {address});
+        byId('devices').append(button);
+      }
+      statusLine.textContent = Object.keys(result.devices).length ? 'Tap your adapter.' : 'No vLinker found. Check the ignition and scan again.';
+    } else if (path === 'rpm') {
+      statusLine.textContent = result.rpm + ' RPM · ' + (result.rpm ? 'Engine running' : 'Engine stopped');
+    } else {
+      showAdapter(result.adapter);
+      if (result.drive) showDrive(result.drive);
+      if (path !== 'status' || message) byId('devices').replaceChildren();
+      if (path === 'pair') {
+        byId('start').textContent = 'Start drive';
+        statusLine.textContent = 'Paired. Start the engine while parked to check RPM.';
+      } else if (path === 'start') {
+        statusLine.textContent = 'Recording continues when you leave Wi-Fi.';
+      } else if (path === 'stop') {
+        statusLine.textContent = 'Drive saved on the Pi.';
+      } else if (message) {
+        statusLine.textContent = '';
+      }
+    }
+  } catch (error) {
+    statusLine.textContent = error instanceof TypeError ? 'Connection lost. Reopen the page on home Wi-Fi to check the recorder.' : error.message;
+  } finally {
+    busy = false;
+    buttons.forEach(button => button.disabled = false);
+  }
+}
+byId('login').onsubmit = event => {
+  event.preventDefault();
+  token = byId('key').value.trim();
+  byId('key').value = '';
+  request('status', 'Checking setup key…');
+};
+byId('scan').onclick = () => request('scan', 'Scanning for 10 seconds…');
+byId('rpm').onclick = () => request('rpm', 'Reading engine speed…');
+byId('start').onclick = () => request('start', 'Starting recorder…', {gpsOnly: !adapter});
+byId('stop').onclick = () => request('stop', 'Saving drive…');
+byId('download').onclick = () => request('download', 'Preparing download…');
+byId('shutdown').onclick = () => {
+  if (confirm(active ? 'Stop and save this drive, then shut down the Pi?' : 'Shut down the Pi?')) {
+    request('shutdown', 'Finishing the log and shutting down…', {confirm: true});
+  }
+};
+setInterval(() => {
+  if (active && !document.hidden) request('status', '');
+}, 3000);
+if (token) request('status', 'Checking saved adapter…');
+else byId('login').hidden = false;
+</script>
+</html>

@@ -1,0 +1,9 @@
+[project]
+name = "townhaus-motor-enclosure"
+version = "0.1.0"
+description = "Parametric enclosure for the Townhaus Motor recorder"
+requires-python = ">=3.12,<3.14"
+dependencies = ["build123d"]
+
+[tool.uv]
+package = false

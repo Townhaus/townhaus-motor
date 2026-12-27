@@ -1,0 +1,16 @@
+/ansible/inventory.ini
+__pycache__/
+/enclosure/.venv/
+/enclosure/build/
+*.jsonl
+*.ndjson
+/captures/
+.env
+.env.*
+!.env.example
+dietpi.txt
+dietpi-wifi.txt
+adapter.json
+token
+*.pem
+*.key

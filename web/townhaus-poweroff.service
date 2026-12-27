@@ -1,0 +1,7 @@
+[Unit]
+Description=Power off the recorder after a confirmed phone request
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/rm -f /run/townhaus-pairing/poweroff
+ExecStart=/usr/bin/systemctl --no-block poweroff

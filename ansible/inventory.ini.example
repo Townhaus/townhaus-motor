@@ -1,0 +1,6 @@
+[vehicle_recorder]
+bmw-recorder ansible_host=bmw-recorder.local ansible_user=root
+
+[vehicle_recorder:vars]
+ansible_python_interpreter=/usr/bin/python3
+ansible_ssh_transfer_method=piped

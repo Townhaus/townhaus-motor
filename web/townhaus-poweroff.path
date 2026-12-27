@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for a confirmed Townhaus Motor shutdown
+
+[Path]
+PathExists=/run/townhaus-pairing/poweroff
+
+[Install]
+WantedBy=multi-user.target
