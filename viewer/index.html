@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Townhaus Motor · Ride explorer</title>
+  <link rel="stylesheet" href="/leaflet.css">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/leaflet.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="wrap"><strong>Townhaus <span>Motor</span></strong><a href="/list">All rides</a></div></header>
+<main class="wrap">
+  <div class="heading">
+    <div><h1>Ride explorer</h1><div id="time"></div></div>
+    <label>Ride <select id="rides"></select></label>
+  </div>
+  <p id="error" role="alert" hidden></p>
+  <div id="stats"></div>
+  <div class="layout">
+    <section class="route">
+      <div class="toolbar"><h2>Route</h2><div><button id="streets">Show streets</button><button id="fit">Fit route</button></div></div>
+      <div id="map" aria-label="GPS route"></div>
+      <div class="legend"><span class="start">Start</span><span class="end">End</span><span id="pointCount"></span></div>
+    </section>
+    <section class="status">
+      <div class="toolbar"><h2>Recording status</h2><span id="badge"></span></div>
+      <div id="health"></div>
+      <h3>Last vehicle readings</h3>
+      <div id="sensors"></div>
+    </section>
+  </div>
+  <section class="plot">
+    <div class="toolbar"><h2>Timeline</h2><select id="metric" aria-label="Plot metric"></select></div>
+    <canvas id="chart" aria-label="Readings over elapsed time"></canvas>
+    <div id="cursor" aria-live="polite"></div>
+  </section>
+  <section class="raw">
+    <div class="toolbar"><h2>Raw readings <small id="count"></small></h2>
+      <div><select id="filter" aria-label="Filter readings"></select><input type="search" id="search" placeholder="Search records" aria-label="Search records"></div>
+    </div>
+    <div class="scroll"><table><thead><tr><th>Elapsed</th><th>Local time</th><th>Source</th><th>Reading</th><th>Original value</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div class="pager"><button id="prev">Previous</button><span id="range"></span><button id="next">Next</button></div>
+  </section>
+</main>
+</body>
+</html>

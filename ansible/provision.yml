@@ -111,7 +111,37 @@
             - web/index.html
             - web/pairing.py
             - scripts/capture_drive.py
+            - scripts/sync_rides.py
           register: pairing_files
+
+        - name: Check for the local Townhaus upload configuration
+          ansible.builtin.stat:
+            path: "{{ lookup('env', 'HOME') }}/.config/townhaus-motor/upload.key"
+          delegate_to: localhost
+          become: false
+          register: upload_config
+
+        - name: Install upload credentials and the trusted CA
+          when: upload_config.stat.exists
+          block:
+            - name: Create the upload configuration directory
+              ansible.builtin.file:
+                path: /etc/townhaus-motor
+                state: directory
+                owner: root
+                group: townhaus-pairing
+                mode: "0750"
+
+            - name: Copy the device key and CA
+              ansible.builtin.copy:
+                src: "{{ lookup('env', 'HOME') }}/.config/townhaus-motor/{{ item }}"
+                dest: "/etc/townhaus-motor/{{ item }}"
+                owner: root
+                group: townhaus-pairing
+                mode: "0640"
+              loop: [ca.crt, upload.key]
+              no_log: true
+              register: upload_files
 
         - name: Install the phone controls and dedicated shutdown units
           ansible.builtin.copy:
@@ -136,7 +166,7 @@
             name: townhaus-pairing.service
             daemon_reload: "{{ pairing_unit.changed }}"
             enabled: true
-            state: "{{ 'restarted' if pairing_files.changed or pairing_unit.changed else 'started' }}"
+            state: "{{ 'restarted' if pairing_files.changed or pairing_unit.changed or upload_files is changed else 'started' }}"
 
     - name: Check that the GPIO UART exists after reboot
       ansible.builtin.stat:

@@ -5,6 +5,7 @@ Wants=bluetooth.service
 
 [Service]
 User=townhaus-pairing
+Environment=PARKED_POWEROFF_SECONDS=0
 SupplementaryGroups=dialout
 RuntimeDirectory=townhaus-pairing
 RuntimeDirectoryMode=0700

@@ -17,11 +17,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from capture_drive import elm_command, open_obd, pid_payloads
+from sync_rides import CONFIG, sync_loop
 
 STATE = Path("/var/lib/townhaus-pairing")
 DEVICE = STATE / "adapter.json"
 DRIVES = STATE / "drives"
 POWEROFF = Path("/run/townhaus-pairing/poweroff")
+MODE = POWEROFF.with_name("mode")
 PAGE = Path(__file__).with_name("index.html").read_bytes()
 ADDRESS = r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}"
 NAME = re.compile(r"vLinker BM(?:-Android|\+)?", re.I)
@@ -101,7 +103,8 @@ def configure(address):
         pair(address)
     if not paired(address):
         raise ValueError("BlueZ did not confirm pairing. Scan again.")
-    channel = serial_channel(run("sdptool", "browse", address, timeout=15))
+    # The BM+ can omit its serial service from the public browse group.
+    channel = serial_channel(run("sdptool", "search", "--bdaddr", address, "SP", timeout=15))
     adapter = {"address": address, "channel": channel}
     temporary = DEVICE.with_suffix(".tmp")
     temporary.write_text(json.dumps(adapter))
@@ -122,7 +125,7 @@ def recording():
     return process is not None and process.poll() is None
 
 
-def start_drive(adapter):
+def start_drive(adapter, automatic=False, detect=False):
     global process, current_log
     if recording():
         raise ValueError("A drive is already recording.")
@@ -131,11 +134,17 @@ def start_drive(adapter):
     command = [sys.executable, "-B", str(Path(__file__).with_name("capture_drive.py")), str(current_log)]
     if adapter:
         command.extend(["--obd-address", adapter["address"], "--channel", str(adapter["channel"])])
+    if automatic:
+        command.extend(["--auto-idle", "90", "--poweroff-after", os.getenv("PARKED_POWEROFF_SECONDS", "0")])
+    MODE.unlink(missing_ok=True)
+    if detect:
+        command.extend(["--mode-file", str(MODE)])
     process = subprocess.Popen(command)
     # Wait until the recorder has installed its signal handlers and opened its log.
     deadline = time.monotonic() + 5
     while recording() and time.monotonic() < deadline:
-        if current_log.exists() and current_log.stat().st_size:
+        ready = MODE if detect else current_log
+        if ready.exists() and ready.stat().st_size:
             return
         time.sleep(0.05)
     if recording():
@@ -151,15 +160,16 @@ def stop_drive():
 
 
 def drive_status():
-    active = recording()
-    path = current_log if active else max(DRIVES.glob("drive-*.jsonl"), default=None)
+    running = recording()
+    mode = MODE.read_text() if running and MODE.exists() else None
+    path = max(DRIVES.glob("drive-*.jsonl"), key=lambda file: file.stat().st_mtime_ns, default=None)
     if not path or not path.exists():
-        return {"active": active}
+        return {"active": running and mode not in ("checking", "home"), "mode": mode}
     # Only read the last few seconds of the file, even on long drives.
     with path.open("rb") as log:
         log.seek(max(0, path.stat().st_size - 16384))
         rows = log.read().splitlines()
-    status = {"active": active, "file": path.name, "complete": False}
+    status = {"active": running, "file": path.name, "complete": False, "mode": mode}
     for raw in rows:
         try:
             row = json.loads(raw)
@@ -172,26 +182,41 @@ def drive_status():
             status["rpm"] = row["value"]
         elif row.get("event") == "error":
             status[row["source"] + "_error"] = row["detail"]
+        elif row.get("event") == "paused":
+            status["obd_error"] = "Paused until movement"
+            status.pop("rpm", None)
+        elif row.get("event") == "reconnecting":
+            status.pop("obd_error", None)
         elif row.get("event") == "capture_stopped":
-            status["complete"] = row["reason"] == "requested"
+            status["complete"] = row["reason"] in ("requested", "parked")
+            status["active"] = False
+            status["armed"] = running and row["reason"] == "parked"
+    if mode in ("checking", "home") and not current_log.exists():
+        status["active"] = False
+        status["armed"] = False
     return status
 
 
 def action(path, data):
     if POWEROFF.exists():
         raise ValueError("Shutdown is in progress.")
-    if path in ("/scan", "/pair", "/rpm") and recording():
-        raise ValueError("Stop the drive before using Bluetooth setup.")
+    if path in ("/scan", "/pair", "/rpm", "/start") and recording():
+        if not MODE.exists() or MODE.read_text() != "home" or drive_status()["active"]:
+            raise ValueError("Stop the drive before using Bluetooth setup or starting another drive.")
+        if path in ("/start", "/pair"):
+            stop_drive()
     if path == "/scan":
         run("bluetoothctl", "--timeout", "10", "scan", "bredr", timeout=15)
         return {"devices": adapters()}
     if path == "/pair":
-        return {"adapter": configure(data.get("address"))}
+        adapter = configure(data.get("address"))
+        start_drive(adapter, automatic=True, detect=True)
+        return {"adapter": adapter, "drive": drive_status()}
     adapter = json.loads(DEVICE.read_text()) if DEVICE.exists() else None
     if path == "/start":
         if not adapter and data.get("gpsOnly") is not True:
             raise ValueError("Pair the vLinker first or choose GPS only.")
-        start_drive(None if data.get("gpsOnly") is True else adapter)
+        start_drive(None if data.get("gpsOnly") is True else adapter, automatic=True)
     if path == "/stop":
         stop_drive()
     if path == "/shutdown":
@@ -275,7 +300,13 @@ def main():
         token.write_text(secrets.token_urlsafe(24))
     with ThreadingHTTPServer(("0.0.0.0", 8080), Handler) as server:
         server.token = token.read_bytes()
-        server.timeout = 60
+        if DEVICE.exists():
+            try:
+                start_drive(json.loads(DEVICE.read_text()), automatic=True, detect=True)
+            except (OSError, ValueError, KeyError) as error:
+                print(f"Automatic recording failed: {error}", flush=True)
+        if (CONFIG / "upload.key").exists():
+            threading.Thread(target=sync_loop, args=(DRIVES,), daemon=True).start()
         server.serve_forever()
 
 

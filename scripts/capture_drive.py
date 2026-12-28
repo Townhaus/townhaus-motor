@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a manually started GPS and read-only OBD-II session on the Pi."""
+"""Capture GPS and read-only OBD-II sessions on the Pi."""
 
 import argparse
 import json
@@ -18,10 +18,15 @@ PIDS = {
     0x0C: ("engine_rpm", "rpm", 2, 1, lambda data: int.from_bytes(data, "big") / 4),
     0x0D: ("vehicle_speed", "km/h", 1, 1, lambda data: data[0]),
     0x05: ("coolant_temperature", "C", 1, 1, lambda data: data[0] - 40),
+    0x1F: ("engine_runtime", "s", 2, 5, lambda data: int.from_bytes(data, "big")),
     0x2F: ("fuel_level", "%", 1, 15, lambda data: data[0] * 100 / 255),
     0x42: ("control_module_voltage", "V", 2, 5, lambda data: int.from_bytes(data, "big") / 1000),
+    0x46: ("ambient_temperature", "C", 1, 30, lambda data: data[0] - 40),
     0x5C: ("engine_oil_temperature", "C", 1, 5, lambda data: data[0] - 40),
     0x5E: ("engine_fuel_rate", "L/h", 2, 2, lambda data: int.from_bytes(data, "big") / 20),
+    # 9D returns engine and vehicle rates in one reply. The first pair is the engine.
+    0x9D: ("engine_fuel_rate_mass", "g/s", 4, 2, lambda data: int.from_bytes(data[:2], "big") / 50),
+    0xA6: ("odometer", "km", 4, 60, lambda data: int.from_bytes(data, "big") / 10),
 }
 
 
@@ -137,18 +142,20 @@ def open_obd(address, channel, stop):
         raise
 
 
-def collect_obd(args, stop, emit):
+def poll_obd(args, stop, drive):
+    """Release the adapter when the vehicle stops answering."""
+    missing_rpm = 0
     with open_obd(args.obd_address, args.channel, stop) as connection:
         supported = discover_pids(connection, stop)
         selected = [pid for pid in PIDS if pid in supported]
-        emit("event", source="obd", event="supported_pids", pids=[f"{pid:02X}" for pid in selected])
+        drive.emit("event", source="obd", event="supported_pids", pids=[f"{pid:02X}" for pid in selected])
         if not selected:
             return
 
         next_poll = dict.fromkeys(selected, time.monotonic())
         while not stop.is_set():
             for pid in selected:
-                if stop.is_set():
+                if stop.is_set() or drive.output is None:
                     return
                 now = time.monotonic()
                 if now < next_poll[pid]:
@@ -157,61 +164,196 @@ def collect_obd(args, stop, emit):
                 next_poll[pid] = now + interval
                 reply = elm_command(connection, f"01{pid:02X}")
                 data = next(pid_payloads(reply, pid, size), None)
-                emit("obd", metric=metric, unit=unit, value=decode(data) if data is not None else None)
+                value = decode(data) if data is not None else None
+                drive.emit("obd", metric=metric, unit=unit, value=value)
+                if pid == 0x0C:
+                    missing_rpm = missing_rpm + 1 if value is None else 0
+                    if missing_rpm >= 3:
+                        raise ConnectionError("No RPM replies")
             stop.wait(max(0, min(next_poll.values()) - time.monotonic()))
 
 
-def capture(args, output, stop):
-    started = time.monotonic()
-    lock = threading.Lock()
-    last_sync = started
+def moving(fix):
+    if not fix["fix_valid"] or fix["sentence_type"] != "RMC":
+        return False
+    try:
+        return float(fix["nmea"].split(",")[7]) >= 3  # knots
+    except ValueError:
+        return False
 
-    def emit(kind, **data):
-        nonlocal last_sync
-        with lock:
+
+class Drive:
+    """Keep the GPS receiver open between automatic trips, with one file per leg."""
+
+    def __init__(self, args, output):
+        self.args = args
+        self.output = output
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.motion = 0
+        self.parked_at = None
+        self.detecting = args.mode_file is not None
+        self.deadline = time.monotonic() + 30
+        self.car = not self.detecting
+        self.first_log = True
+        if self.detecting:
+            self.set_mode("checking")
+        else:
+            self.begin()
+
+    def set_mode(self, mode):
+        if self.args.mode_file:
+            self.args.mode_file.write_text(mode)
+
+    def open_trip(self):
+        path = self.args.output if self.first_log else self.args.output.with_name(f"drive-{time.time_ns()}.jsonl")
+        self.output = new_log(path)
+        self.first_log = False
+        self.begin()
+
+    def begin(self):
+        self.first_log = False
+        self.parked_at = None
+        self.started = self.last_activity = self.last_sync = time.monotonic()
+        self.write("event", event="capture_started", schema_version=1)
+
+    def write(self, kind, **data):
+        now = time.monotonic()
+        row = {
+            "type": kind,
+            "received_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "elapsed_s": round(now - self.started, 3),
+            **data,
+        }
+        self.output.write(json.dumps(row) + "\n")
+        self.output.flush()
+        if now - self.last_sync >= 2:
+            os.fsync(self.output.fileno())
+            self.last_sync = now
+
+    def emit(self, kind, **data):
+        with self.lock:
             now = time.monotonic()
-            row = {
-                "type": kind,
-                "received_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                "elapsed_s": round(now - started, 3),
-                **data,
-            }
-            output.write(json.dumps(row) + "\n")
-            output.flush()
-            if now - last_sync >= 2:
-                os.fsync(output.fileno())
-                last_sync = now
+            if kind == "gps" and data["sentence_type"] == "RMC":
+                self.motion = self.motion + 1 if moving(data) else 0
+                if self.motion >= 2:
+                    self.last_activity = now
+                    if self.output is None:
+                        self.open_trip()
+                    self.wake.set()
+            if kind == "event" and data.get("event") == "supported_pids" and not self.car:
+                self.car = True
+                self.detecting = False
+                self.set_mode("car")
+                if self.output is None:
+                    self.open_trip()
+            if self.output is None:
+                return
+            if (kind == "obd" and data["metric"] in ("vehicle_speed", "engine_rpm")
+                    and (data["value"] or 0) > 0):
+                self.last_activity = now
+            self.write(kind, **data)
 
-    def run_sensor(name, collect):
+    def finish(self, reason):
+        self.write("event", event="capture_stopped", reason=reason)
+        os.fsync(self.output.fileno())
+        self.output.close()
+        self.output = None
+        self.parked_at = time.monotonic()
+        self.wake.clear()
+
+    def check_idle(self):
+        with self.lock:
+            if self.detecting and time.monotonic() >= self.deadline:
+                self.detecting = False
+                self.set_mode("home")
+            if (self.output and self.args.auto_idle
+                    and time.monotonic() - self.last_activity >= self.args.auto_idle):
+                self.finish("parked")
+            if self.car and self.parked_at and self.args.poweroff_after:
+                if time.monotonic() - self.parked_at >= self.args.poweroff_after:
+                    Path("/run/townhaus-pairing/poweroff").touch(exist_ok=False)
+                    return True
+        return False
+
+
+def collect_obd(args, stop, drive):
+    """Try at startup, then wait for movement before reconnecting a sleeping adapter."""
+    while not stop.is_set():
+        drive.wake.clear()
         try:
-            collect(args, stop, emit)
+            poll_obd(args, stop, drive)
+            if stop.is_set() or drive.output is not None:
+                return
+        except (OSError, ValueError) as error:
+            if stop.is_set():
+                return
+            drive.emit("event", source="obd", event="paused", detail=str(error))
+        if drive.detecting and time.monotonic() < drive.deadline:
+            if stop.wait(5):
+                return
+            if drive.detecting and time.monotonic() < drive.deadline:
+                continue
+        while not stop.is_set() and not drive.wake.wait(0.25):
+            pass
+        if stop.wait(2):
+            return
+        with drive.lock:
+            if drive.output is None or drive.motion < 2:
+                continue
+            drive.write("event", source="obd", event="reconnecting")
+
+
+def capture(args, output, stop):
+    drive = Drive(args, output)
+
+    def run_sensor(name, collect, target):
+        try:
+            collect(args, stop, target)
         except (OSError, ValueError, ImportError, AttributeError) as error:
             if not stop.is_set():
                 print(f"{name}: {error}", flush=True)
-                emit("event", source=name, event="error", detail=str(error))
+                drive.emit("event", source=name, event="error", detail=str(error))
 
-    workers = [threading.Thread(target=run_sensor, args=("gps", collect_gps))]
+    workers = [threading.Thread(target=run_sensor, args=("gps", collect_gps, drive.emit))]
     if args.obd_address:
-        workers.append(threading.Thread(target=run_sensor, args=("obd", collect_obd)))
-    emit("event", event="capture_started", schema_version=1)
+        workers.append(threading.Thread(target=run_sensor, args=("obd", collect_obd, drive)))
     for worker in workers:
         worker.start()
     while any(worker.is_alive() for worker in workers):
         for worker in workers:
             worker.join(timeout=0.25)
-    emit("event", event="capture_stopped", reason="requested" if stop.is_set() else "sources_ended")
-    os.fsync(output.fileno())
+        if not stop.is_set() and drive.check_idle():
+            stop.set()
+    with drive.lock:
+        if drive.output:
+            drive.finish("requested" if stop.is_set() else "sources_ended")
     return 0 if stop.is_set() else 1
+
+
+def new_log(path):
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # An uploader can read the growing file, but must wait for close before publishing it.
+    import fcntl
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    return os.fdopen(descriptor, "w", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new JSON Lines file")
+    parser.add_argument("--auto-idle", type=int, default=0, help="Save after this many stationary seconds and resume on motion")
+    parser.add_argument("--poweroff-after", type=int, default=0, help="Request shutdown this many seconds after parking")
+    parser.add_argument("--mode-file", type=Path, help="Detect the car before starting and report the current mode")
     parser.add_argument("--gps-device", default="/dev/serial0")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--obd-address", help="paired Bluetooth Classic device MAC address")
     parser.add_argument("--channel", type=int, help="RFCOMM Serial Port channel reported by sdptool")
     args = parser.parse_args()
+    if args.mode_file and not args.obd_address:
+        parser.error("Automatic mode detection requires a paired adapter")
+    if args.auto_idle < 0 or args.poweroff_after < 0 or (args.poweroff_after and not args.auto_idle):
+        parser.error("Use nonnegative timers and enable --auto-idle before --poweroff-after")
     if args.obd_address and not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", args.obd_address):
         parser.error("--obd-address must be a Bluetooth MAC address")
     if bool(args.obd_address) != (args.channel is not None) or (
@@ -223,8 +365,9 @@ def main():
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
     try:
-        descriptor = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        if args.mode_file:
+            return capture(args, None, stop)
+        with new_log(args.output) as output:
             print(f"Recording to {args.output}", flush=True)
             return capture(args, output, stop)
     except OSError as error:

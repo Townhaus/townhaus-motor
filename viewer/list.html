@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Townhaus Motor · Rides</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/list.js"></script>
+</head>
+<body>
+<header><div class="wrap"><strong>Townhaus <span>Motor</span></strong><a href="/">Ride explorer</a></div></header>
+<main class="wrap">
+  <div class="heading"><h1>Rides</h1><button id="trash">Trash</button></div>
+  <p id="error" role="alert" hidden></p>
+  <section class="scroll">
+    <table class="library">
+      <thead><tr><th>Started</th><th>Duration</th><th>GPS distance</th><th>GPS fixes</th><th>OBD readings</th><th>Action</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+  <p id="empty" hidden>No rides here.</p>
+</main>
+</body>
+</html>

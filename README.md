@@ -4,6 +4,39 @@ Townhaus Motor is a local-first trip recorder for a BMW wagon. The initial hardw
 
 The [printable enclosure](enclosure/README.md) holds the Pi and BE-880 together with the antenna facing up. Print the fit pieces before the full case.
 
+## Explore recorded rides on your Mac
+
+Install the local map library once, then start the viewer with the downloaded logs.
+
+```sh
+npm ci --prefix viewer
+python3 viewer/serve.py ~/Downloads/drive-*.jsonl
+```
+
+Open [the local viewer](http://127.0.0.1:8765/). The ride selector follows the order of the file arguments and opens the last one by default. Click the timeline or a raw reading to locate that time on the route. Filter the table by sensor or search the original records. Missing OBD values appear as gaps in the charts and as `null` in the table.
+
+The server listens only on the Mac's loopback address and serves only the named files. The route works offline. **Show streets** requests OpenStreetMap tiles for the visible area after confirmation. Stop the server with Ctrl+C.
+
+GPS distance integrates RMC speed over time and skips gaps longer than four seconds. Moving time counts intervals above 1 km/h. Vehicle readings show the last available value for each sensor.
+
+## Automatic uploads to Townhaus
+
+The Beelink service runs behind Caddy at `https://motor.home.arpa/`. It uses the existing internal Caddy CA and an AdGuard DNS rewrite. The viewer username is `motor`. The private password lives in `~/.config/townhaus-motor/viewer.password` on the deployment Mac.
+
+Open **All rides** to compare completed recordings by date, duration, GPS distance and OBD readings. **Delete** moves a recording to `rides/.trash/` on the server. Use **Trash** to restore it. The Pi retains its original log and upload receipt.
+
+The recorder sends 256 KiB chunks over HTTPS while the Pi is online. It resumes from the acknowledged byte offset and publishes the file only after the recorder releases its lock and both copies have the same SHA-256 digest. Interrupted files can be uploaded on the next boot. A `.synced` receipt stays next to the original file. The background uploader never holds up shutdown.
+
+To install the uploader, put the device's `upload.key` and the Caddy root certificate `ca.crt` in `~/.config/townhaus-motor/` on the control machine. Run the pairing deployment with the Pi online and idle.
+
+```sh
+ansible-playbook -i ansible/inventory.ini ansible/provision.yml --tags pairing
+```
+
+The service reads the files from `/etc/townhaus-motor/` on the Pi. Check progress with `journalctl -u townhaus-pairing`. To import completed logs from a Mac, run `python3 scripts/sync_rides.py --config ~/.config/townhaus-motor ~/Downloads/drive-*.jsonl`.
+
+The [Beelink Compose service](viewer/compose.yaml) expects `app/` containing the viewer files and Leaflet assets, a writable `rides/` directory and a private `auth.json` with SHA-256 hashes of the complete Basic and Bearer authorization headers under `viewer` and `upload`. Keep credentials and ride files outside Git.
+
 ## Prepare the microSD card
 
 Flash the DietPi **Raspberry Pi 1/Zero (1) ARMv6** image. In Raspberry Pi Imager, choose **Use custom** and select `DietPi_RPi1-ARMv6-Trixie.img.xz`. Select the microSD card by capacity and skip Imager's OS customization. Remount the boot volume and run this from the project directory on your Mac. Use the volume name shown under `/Volumes` and the public key you use for SSH.
@@ -52,11 +85,19 @@ ssh root@bmw-recorder.local 'printf "http://bmw-recorder.local:8080/#"; cat /var
 2. Open **Bluetooth setup**, tap **Scan for vLinker**, then tap your adapter. The page handles the default PIN, checks the Bluetooth bond and looks up the serial channel. If the adapter was already paired, it skips pairing.
 3. With the engine running while parked, tap **Check engine RPM**. This takes one reading and closes the connection.
 
-4. Tap **Start drive** and check for a GPS fix and RPM before leaving. With no saved adapter, **Start GPS-only drive** records the route alone. The Pi keeps recording when your phone disconnects or leaves Wi-Fi range.
-5. Once parked at home, reopen the page while the Pi has power. Tap **Stop and save**, then **Download last drive** to copy the JSON Lines file to the phone. If power cut out first, the page offers the interrupted log after the next boot.
+4. After pairing and on each boot, the Pi checks for the saved adapter. With no saved adapter, **Start GPS-only drive** records the route alone. Recording continues outside Wi-Fi range.
+5. Once parked at home, reopen the page while the Pi has power. Tap **Download last drive** after the ride saves. **Stop and save** ends the session early and disables automatic resumption until you start again or restart the service.
 6. To power off, tap **Shut down Pi** and confirm. This stops and saves an active drive before requesting poweroff. Wait for the green LED to go out before unplugging. To boot again, cycle power. Download before shutting down if you want the file immediately.
 
-The Pi saves the address and channel in `/var/lib/townhaus-pairing/adapter.json` and the drive files under `/var/lib/townhaus-pairing/drives/`. Each drive gets a new file. The phone page shows the latest one. Use either the page or the SSH workflow for a given drive so the two recorders don't compete for the sensors.
+The Pi saves the address and channel in `/var/lib/townhaus-pairing/adapter.json` and the drive files under `/var/lib/townhaus-pairing/drives/`. Each drive gets a new file. The phone page shows the latest one. Stop automatic recording before using the SSH workflow so the two recorders don't compete for the sensors.
+
+### Automatic trips and parking
+
+On boot the Pi tries the paired vLinker for up to 30 seconds. A valid OBD capability response selects **car mode** and starts a log. Without a reply it stays awake in **home mode**, with no automatic shutdown or empty desk logs. GPS movement starts a log and retries OBD. A successful reply then switches to car mode. Bluetooth loss alone never triggers shutdown. The phone page displays the current mode.
+
+The recorder closes the log after 90 seconds without engine RPM, vehicle speed or sustained GPS movement. A timeout or three consecutive missing RPM replies pauses OBD polling. Two consecutive valid GPS speed reports at or above 3 knots (about 3.5 mph) trigger a reconnect and open a new log if parked. A garage without GPS reception can delay resumption. An abrupt power cut can still interrupt a log before the timer expires.
+
+The default keeps the Pi awake while parked so it can detect the next departure on battery power. For an outlet that reliably cycles off and on, set `PARKED_POWEROFF_SECONDS` in a systemd override for `townhaus-pairing.service` to a positive number of seconds **after the ride saves**. For example, 30 requests shutdown after about two minutes of inactivity. A halted Pi needs a power cycle to restart. Leave the value at 0 on a battery.
 
 To redeploy just the page on an already provisioned Pi, run `ansible-playbook -i ansible/inventory.ini ansible/provision.yml --tags pairing`.
 
@@ -94,7 +135,7 @@ Check for `Paired: yes` and a `Serial Port` service in the `info` output. If you
 Back at the Pi shell, look for the RFCOMM `Channel` under `Serial Port`. Use that number in place of the example channel `1`. [BlueZ SDP tool reference](https://manpages.debian.org/bookworm/bluez/sdptool.1.en.html)
 
 ```sh
-sdptool browse AA:BB:CC:DD:EE:FF
+sdptool search --bdaddr AA:BB:CC:DD:EE:FF SP
 ```
 
 The capture script is already installed at `/root/capture_drive.py` on the DietPi recorder. For a fresh installation, copy it from the project directory on your Mac before connecting over SSH.
@@ -115,9 +156,9 @@ tail -f /var/tmp/townhaus-drive-01.jsonl
 
 Before leaving, look for a `gps` row with `"fix_valid": true` and an `obd` row with a plausible idle `engine_rpm` value. Press **Ctrl+C** to stop watching the log. The service keeps recording after SSH disconnects and the Pi leaves home Wi-Fi.
 
-The file stores timestamped RMC/GGA sentences and any supported readings for RPM, speed, coolant temperature, fuel level (%), control-module voltage (V), oil temperature, and engine fuel rate (L/h). The `supported_pids` event lists which readings the car advertises. The recorder logs sensor errors and keeps the other stream running. Use a new filename for each attempt.
+The file stores timestamped RMC/GGA sentences and supported OBD readings. The `supported_pids` event lists the readings the car advertises. In addition to RPM, speed, coolant and oil temperatures, fuel level and control-module voltage, the recorder checks engine runtime (1F, seconds), ambient temperature (46, °C), odometer (A6, km), and engine fuel rate (5E, L/h or 9D, g/s). The recorder logs sensor errors and keeps the other stream running. Use a new filename for each attempt.
 
-Per-wheel tire pressure, 12 V battery state of charge, and dashboard miles to empty need BMW-specific diagnostics. Check the tire-pressure display in iDrive and the available live values in BimmerLink to identify what this car exposes. [BMW F31 vehicle electronics and power management](https://bmwrepairguide.com/virtual-library/technical-training/ST1301-F31-Complete-Vehicle.pdf) · [BimmerLink live data](https://bimmerlink.app/)
+Per-wheel tire pressure, 12 V battery state of charge, service mileage remaining and dashboard miles to empty need BMW-specific diagnostics. Check iDrive and the available live values in BimmerLink to identify what this car exposes. [BMW F31 vehicle electronics and power management](https://bmwrepairguide.com/virtual-library/technical-training/ST1301-F31-Complete-Vehicle.pdf) · [BimmerLink live data](https://bimmerlink.app/)
 
 ### 3. Save the drive
 

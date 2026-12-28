@@ -57,6 +57,7 @@ const byId = id => document.getElementById(id);
 const statusLine = byId('status');
 let busy = false;
 let active = false;
+let armed = false;
 let adapter = null;
 let lastFile = null;
 let token = location.hash.slice(1) || sessionStorage.getItem('setupKey');
@@ -68,15 +69,21 @@ function showAdapter(saved) {
 }
 function showDrive(drive) {
   active = drive.active;
+  armed = !!drive.armed;
   lastFile = drive.file;
-  byId('start').hidden = active;
+  byId('start').hidden = active || armed || drive.mode === 'checking';
   byId('start').textContent = adapter ? 'Start drive' : 'Start GPS-only drive';
-  byId('stop').hidden = !active;
+  byId('stop').hidden = !active && !armed;
+  byId('stop').textContent = armed ? 'Stop automatic recording' : 'Stop and save';
   byId('download').hidden = active || !lastFile;
-  byId('setup').hidden = active;
+  byId('setup').hidden = active || drive.mode === 'checking';
   const elapsed = Math.floor((drive.seconds || 0) / 60) + ':' + String((drive.seconds || 0) % 60).padStart(2, '0');
   let label = active ? 'Recording' : lastFile ? (drive.complete ? 'Last drive saved' : 'Last drive interrupted') : 'Ready';
   if (lastFile) label += ' · ' + elapsed;
+  if (armed) label += '\nWaiting for movement';
+  if (drive.mode === 'checking') label += '\nChecking for the vLinker…';
+  if (drive.mode === 'home') label += '\nHome mode · Automatic shutdown off';
+  if (drive.mode === 'car') label += '\nCar mode';
   if (active) {
     label += '\nGPS: ' + (drive.gps_error || drive.gps || 'Waiting');
     if (adapter) label += '\nOBD: ' + (drive.obd_error || (drive.rpm != null ? drive.rpm + ' RPM' : 'Waiting'));
@@ -117,7 +124,7 @@ async function request(path, message, data = {}) {
     byId('login').hidden = true;
     byId('controls').hidden = false;
     if (result.shutdown) {
-      active = false;
+      active = armed = false;
       byId('controls').hidden = true;
       statusLine.textContent = 'Shutting down. Wait for the green LED to go out before unplugging power.';
     } else if (path === 'scan') {
@@ -173,7 +180,7 @@ byId('shutdown').onclick = () => {
   }
 };
 setInterval(() => {
-  if (active && !document.hidden) request('status', '');
+  if (token && !document.hidden && !byId('controls').hidden) request('status', '');
 }, 3000);
 if (token) request('status', 'Checking saved adapter…');
 else byId('login').hidden = false;
