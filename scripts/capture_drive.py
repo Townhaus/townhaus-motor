@@ -104,6 +104,39 @@ def pid_payloads(reply, pid, size):
             yield frame[len(prefix):]
 
 
+def read_bmw_odometer(connection):
+    """Test the BMW-specific identifier without assuming this ECU supports it."""
+    reply = elm_command(connection, "223016")
+    values = set()
+    for line in reply.splitlines():
+        try:
+            frame = bytes.fromhex(line)
+        except ValueError:
+            continue
+        if len(frame) == 6 and frame.startswith(bytes.fromhex("623016")):
+            values.add(int.from_bytes(frame[3:], "big"))
+    if len(values) == 1:
+        km = values.pop()
+        if 0 < km < 2_000_000:
+            return {"km": km}
+    if len(values) > 1:
+        return {"error": "The car returned conflicting mileage readings."}
+    return {"error": "No usable BMW mileage reading. Check the ignition and try again."}
+
+
+def check_odometer_request(connection, channel):
+    if channel is None:
+        return
+    try:
+        request = channel.recv(32)
+    except BlockingIOError:
+        return
+    if not request:
+        return
+    result = read_bmw_odometer(connection)
+    channel.send(json.dumps({"id": request.decode(), **result}).encode())
+
+
 def discover_pids(connection, stop):
     supported = set()
     for base in range(0, max(PIDS), 0x20):
@@ -154,6 +187,8 @@ def poll_obd(args, stop, drive):
 
         next_poll = dict.fromkeys(selected, time.monotonic())
         while not stop.is_set():
+            if drive.output is not None:
+                check_odometer_request(connection, args.odometer_channel)
             for pid in selected:
                 if stop.is_set() or drive.output is None:
                     return
@@ -349,7 +384,12 @@ def main():
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--obd-address", help="paired Bluetooth Classic device MAC address")
     parser.add_argument("--channel", type=int, help="RFCOMM Serial Port channel reported by sdptool")
+    parser.add_argument("--odometer-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.odometer_channel = None
+    if args.odometer_fd is not None:
+        args.odometer_channel = socket.socket(fileno=args.odometer_fd)
+        args.odometer_channel.setblocking(False)
     if args.mode_file and not args.obd_address:
         parser.error("Automatic mode detection requires a paired adapter")
     if args.auto_idle < 0 or args.poweroff_after < 0 or (args.poweroff_after and not args.auto_idle):
