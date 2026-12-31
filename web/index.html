@@ -15,7 +15,7 @@
   input {border:1px solid #bacbc6}
   small {display:block;font-size:14px;font-weight:400}
   #status {min-height:2.9em;margin-bottom:0}
-  #saved {overflow-wrap:anywhere}
+  #saved, #mileage {overflow-wrap:anywhere;white-space:pre-line}
   #devices button {background:#e3f1eb;color:#10483e}
   #stop {background:#98362e}
   #shutdown, #download {color:#244645;background:#e3eeeb}
@@ -80,6 +80,7 @@ function showDrive(drive) {
   byId('stop').textContent = armed ? 'Stop automatic recording' : 'Stop and save';
   byId('download').hidden = active || !lastFile;
   byId('setup').hidden = active || drive.mode === 'checking';
+  byId('odometer').textContent = active ? 'Test BMW odometer' : 'Test both BMW mileage queries';
   byId('odometer').hidden = !adapter || armed || drive.mode === 'checking' || drive.mode === 'home';
   const elapsed = Math.floor((drive.seconds || 0) / 60) + ':' + String((drive.seconds || 0) % 60).padStart(2, '0');
   let label = active ? 'Recording' : lastFile ? (drive.complete ? 'Last drive saved' : 'Last drive interrupted') : 'Ready';
@@ -144,9 +145,12 @@ async function request(path, message, data = {}) {
       }
       statusLine.textContent = Object.keys(result.devices).length ? 'Tap your adapter.' : 'No vLinker found. Check the ignition and scan again.';
     } else if (path === 'odometer') {
-      const miles = Math.round(result.km / 1.609344);
-      byId('mileage').textContent = 'Unverified reading · ' + miles.toLocaleString() + ' mi (' +
-        result.km.toLocaleString() + ' km). Compare with the dashboard.';
+      byId('mileage').textContent = result.results.map(reading => {
+        if (!reading.km) return reading.reply + '\n' + reading.message;
+        const miles = Math.round(reading.km / 1.609344);
+        return reading.reply + '\nUnverified · ' + miles.toLocaleString() + ' mi (' +
+          reading.km.toLocaleString() + ' km). Compare with the dashboard.';
+      }).join('\n\n');
       statusLine.textContent = '';
     } else if (path === 'rpm') {
       statusLine.textContent = result.rpm + ' RPM · ' + (result.rpm ? 'Engine running' : 'Engine stopped');

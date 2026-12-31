@@ -17,7 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from capture_drive import elm_command, open_obd, pid_payloads, read_bmw_odometer
+from capture_drive import elm_command, open_obd, pid_payloads, read_bmw_odometer, read_body_mileage
 from sync_rides import CONFIG, sync_loop
 
 STATE = Path("/var/lib/townhaus-pairing")
@@ -126,7 +126,12 @@ def read_rpm(adapter):
 def test_odometer(adapter):
     if not recording():
         with open_obd(adapter["address"], adapter["channel"], threading.Event()) as connection:
-            return read_bmw_odometer(connection)
+            results = [read_bmw_odometer(connection)]
+            try:
+                results.append(read_body_mileage(connection))
+            except (OSError, ValueError):
+                results.append({"reply": "FEM_BODY", "message": "Adapter connection lost."})
+            return {"results": results}
     if odometer_channel is None or not drive_status()["active"]:
         raise ValueError("Wait for a live OBD connection or stop recording before testing.")
     request = secrets.token_hex(8)
@@ -138,7 +143,7 @@ def test_odometer(adapter):
             break
         result = json.loads(odometer_channel.recv(512))
         if result.pop("id") == request:
-            return result
+            return {"results": [result]}
     raise ValueError("No live OBD reply. Check the ignition and wait for RPM before retrying.")
 
 

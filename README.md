@@ -93,7 +93,7 @@ The Pi saves the address and channel in `/var/lib/townhaus-pairing/adapter.json`
 
 ### Automatic trips and parking
 
-While parked with the ignition on, tap **Test BMW odometer** on the main phone page. During recording, wait for an RPM reading first. The recorder sends one read-only `22 30 16` request on its existing connection. Compare the unverified result with the dashboard before and after a drive. The test expects a three-byte kilometer value after `62 30 16`. It does not add a mileage reading to the trip log.
+While parked with the ignition on, tap **Test BMW odometer** on the main phone page. During recording, wait for an RPM reading first. The recorder sends one read-only `22 30 16` request on its existing connection. To test the body controller too, park, tap **Stop and save**, then **Test both BMW mileage queries**. The second request targets FEM_BODY at address 40 with the candidate identifier `22 17 00`. The page shows the raw responses. Tap **Start drive** to resume recording. Compare the unverified result with the dashboard before and after a drive. The test expects a three-byte kilometer value after `62 30 16`. It does not add a mileage reading to the trip log.
 
 On boot the Pi tries the paired vLinker for up to 30 seconds. A valid OBD capability response selects **car mode** and starts a log. Without a reply it stays awake in **home mode**, with no automatic shutdown or empty desk logs. GPS movement starts a log and retries OBD. A successful reply then switches to car mode. Bluetooth loss alone never triggers shutdown. The phone page displays the current mode.
 

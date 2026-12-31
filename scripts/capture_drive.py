@@ -104,24 +104,41 @@ def pid_payloads(reply, pid, size):
             yield frame[len(prefix):]
 
 
-def read_bmw_odometer(connection):
+def read_bmw_odometer(connection, direct=False):
     """Test the BMW-specific identifier without assuming this ECU supports it."""
-    reply = elm_command(connection, "223016")
+    command = "221700" if direct else "223016"
+    reply = elm_command(connection, command)
+    result = {"reply": command + " · " + (reply.strip() or "Empty reply")}
+    prefix = bytes.fromhex("621700" if direct else "623016")
     values = set()
     for line in reply.splitlines():
         try:
             frame = bytes.fromhex(line)
         except ValueError:
             continue
-        if len(frame) == 6 and frame.startswith(bytes.fromhex("623016")):
+        if direct and frame.startswith(b"\xf1"):
+            frame = frame[1:]
+        if len(frame) == 6 and frame.startswith(prefix):
             values.add(int.from_bytes(frame[3:], "big"))
     if len(values) == 1:
         km = values.pop()
         if 0 < km < 2_000_000:
-            return {"km": km}
+            return {**result, "km": km}
     if len(values) > 1:
-        return {"error": "The car returned conflicting mileage readings."}
-    return {"error": "No usable BMW mileage reading. Check the ignition and try again."}
+        return {**result, "message": "Conflicting mileage readings."}
+    return {**result, "message": "No usable mileage reading."}
+
+
+def read_body_mileage(connection):
+    """Use a separate parked session for the F-series FEM_BODY candidate."""
+    try:
+        for command in ("ATTP6", "ATSH6F1", "ATCEA40", "ATCRA640"):
+            reply = elm_command(connection, command)
+            if "OK" not in reply.split():
+                return {"reply": command + " · " + reply.strip(), "message": "Adapter setup failed."}
+        return read_bmw_odometer(connection, direct=True)
+    finally:
+        elm_command(connection, "ATD")
 
 
 def check_odometer_request(connection, channel):
