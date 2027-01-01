@@ -203,6 +203,7 @@ def poll_obd(args, stop, drive):
             return
 
         next_poll = dict.fromkeys(selected, time.monotonic())
+        first_ambient = True
         while not stop.is_set():
             if drive.output is not None:
                 check_odometer_request(connection, args.odometer_channel)
@@ -217,6 +218,14 @@ def poll_obd(args, stop, drive):
                 reply = elm_command(connection, f"01{pid:02X}")
                 data = next(pid_payloads(reply, pid, size), None)
                 value = decode(data) if data is not None else None
+                if pid == 0x46 and first_ambient and value is not None:
+                    first_ambient = False
+                    if value == -40:
+                        # The BMW can report zero before its outside sensor is ready.
+                        drive.emit("obd", metric=metric, unit=unit, value=None,
+                                   raw_value=value, suspect="startup_temperature")
+                        next_poll[pid] = time.monotonic() + 3
+                        continue
                 drive.emit("obd", metric=metric, unit=unit, value=value)
                 if pid == 0x0C:
                     missing_rpm = missing_rpm + 1 if value is None else 0
@@ -346,14 +355,21 @@ def collect_obd(args, stop, drive):
                 return
             if drive.detecting and time.monotonic() < drive.deadline:
                 continue
-        while not stop.is_set() and not drive.wake.wait(0.25):
-            pass
-        if stop.wait(2):
-            return
+        # Discard movement from before the disconnect. Require two new moving fixes.
         with drive.lock:
-            if drive.output is None or drive.motion < 2:
+            drive.wake.clear()
+            drive.motion = 0
+        while not stop.is_set():
+            if not drive.wake.wait(0.25):
                 continue
-            drive.write("event", source="obd", event="reconnecting")
+            if stop.wait(2):
+                return
+            with drive.lock:
+                if drive.output is None or drive.motion < 2:
+                    drive.wake.clear()
+                    continue
+                drive.write("event", source="obd", event="reconnecting")
+                break
 
 
 def capture(args, output, stop):
