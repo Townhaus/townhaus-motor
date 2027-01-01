@@ -9,6 +9,7 @@ import re
 import secrets
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from capture_drive import elm_command, open_obd, pid_payloads
+from capture_drive import elm_command, open_obd, pid_payloads, read_bmw_odometer, read_body_mileage
 from sync_rides import CONFIG, sync_loop
 
 STATE = Path("/var/lib/townhaus-pairing")
@@ -30,6 +31,7 @@ NAME = re.compile(r"vLinker BM(?:-Android|\+)?", re.I)
 LOCK = threading.Lock()
 process = None
 current_log = None
+odometer_channel = None
 
 
 def run(*args, timeout=10):
@@ -121,12 +123,36 @@ def read_rpm(adapter):
     return int.from_bytes(data, "big") / 4
 
 
+def test_odometer(adapter):
+    if not recording():
+        with open_obd(adapter["address"], adapter["channel"], threading.Event()) as connection:
+            results = [read_bmw_odometer(connection)]
+            try:
+                results.append(read_body_mileage(connection))
+            except (OSError, ValueError):
+                results.append({"reply": "FEM_BODY", "message": "Adapter connection lost."})
+            return {"results": results}
+    if odometer_channel is None or not drive_status()["active"]:
+        raise ValueError("Wait for a live OBD connection or stop recording before testing.")
+    request = secrets.token_hex(8)
+    odometer_channel.send(request.encode())
+    deadline = time.monotonic() + 5
+    while True:
+        ready, _, _ = select.select([odometer_channel], [], [], max(0, deadline - time.monotonic()))
+        if not ready:
+            break
+        result = json.loads(odometer_channel.recv(512))
+        if result.pop("id") == request:
+            return {"results": [result]}
+    raise ValueError("No live OBD reply. Check the ignition and wait for RPM before retrying.")
+
+
 def recording():
     return process is not None and process.poll() is None
 
 
 def start_drive(adapter, automatic=False, detect=False):
-    global process, current_log
+    global process, current_log, odometer_channel
     if recording():
         raise ValueError("A drive is already recording.")
     DRIVES.mkdir(exist_ok=True)
@@ -139,7 +165,17 @@ def start_drive(adapter, automatic=False, detect=False):
     MODE.unlink(missing_ok=True)
     if detect:
         command.extend(["--mode-file", str(MODE)])
-    process = subprocess.Popen(command)
+    if odometer_channel:
+        odometer_channel.close()
+        odometer_channel = None
+    if adapter:
+        odometer_channel, child = socket.socketpair(type=socket.SOCK_DGRAM)
+        odometer_channel.setblocking(False)
+        with child:
+            command.extend(["--odometer-fd", str(child.fileno())])
+            process = subprocess.Popen(command, pass_fds=(child.fileno(),))
+    else:
+        process = subprocess.Popen(command)
     # Wait until the recorder has installed its signal handlers and opened its log.
     deadline = time.monotonic() + 5
     while recording() and time.monotonic() < deadline:
@@ -229,6 +265,8 @@ def action(path, data):
         return {"adapter": adapter, "drive": drive_status()}
     if path == "/rpm" and adapter:
         return {"rpm": read_rpm(adapter)}
+    if path == "/odometer" and adapter:
+        return test_odometer(adapter)
     raise ValueError("Pair the adapter first.")
 
 

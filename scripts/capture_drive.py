@@ -104,6 +104,56 @@ def pid_payloads(reply, pid, size):
             yield frame[len(prefix):]
 
 
+def read_bmw_odometer(connection, direct=False):
+    """Test the BMW-specific identifier without assuming this ECU supports it."""
+    command = "221700" if direct else "223016"
+    reply = elm_command(connection, command)
+    result = {"reply": command + " · " + (reply.strip() or "Empty reply")}
+    prefix = bytes.fromhex("621700" if direct else "623016")
+    values = set()
+    for line in reply.splitlines():
+        try:
+            frame = bytes.fromhex(line)
+        except ValueError:
+            continue
+        if direct and frame.startswith(b"\xf1"):
+            frame = frame[1:]
+        if len(frame) == 6 and frame.startswith(prefix):
+            values.add(int.from_bytes(frame[3:], "big"))
+    if len(values) == 1:
+        km = values.pop()
+        if 0 < km < 2_000_000:
+            return {**result, "km": km}
+    if len(values) > 1:
+        return {**result, "message": "Conflicting mileage readings."}
+    return {**result, "message": "No usable mileage reading."}
+
+
+def read_body_mileage(connection):
+    """Use a separate parked session for the F-series FEM_BODY candidate."""
+    try:
+        for command in ("ATTP6", "ATSH6F1", "ATCEA40", "ATCRA640"):
+            reply = elm_command(connection, command)
+            if "OK" not in reply.split():
+                return {"reply": command + " · " + reply.strip(), "message": "Adapter setup failed."}
+        return read_bmw_odometer(connection, direct=True)
+    finally:
+        elm_command(connection, "ATD")
+
+
+def check_odometer_request(connection, channel):
+    if channel is None:
+        return
+    try:
+        request = channel.recv(32)
+    except BlockingIOError:
+        return
+    if not request:
+        return
+    result = read_bmw_odometer(connection)
+    channel.send(json.dumps({"id": request.decode(), **result}).encode())
+
+
 def discover_pids(connection, stop):
     supported = set()
     for base in range(0, max(PIDS), 0x20):
@@ -153,7 +203,10 @@ def poll_obd(args, stop, drive):
             return
 
         next_poll = dict.fromkeys(selected, time.monotonic())
+        first_ambient = True
         while not stop.is_set():
+            if drive.output is not None:
+                check_odometer_request(connection, args.odometer_channel)
             for pid in selected:
                 if stop.is_set() or drive.output is None:
                     return
@@ -165,6 +218,14 @@ def poll_obd(args, stop, drive):
                 reply = elm_command(connection, f"01{pid:02X}")
                 data = next(pid_payloads(reply, pid, size), None)
                 value = decode(data) if data is not None else None
+                if pid == 0x46 and first_ambient and value is not None:
+                    first_ambient = False
+                    if value == -40:
+                        # The BMW can report zero before its outside sensor is ready.
+                        drive.emit("obd", metric=metric, unit=unit, value=None,
+                                   raw_value=value, suspect="startup_temperature")
+                        next_poll[pid] = time.monotonic() + 3
+                        continue
                 drive.emit("obd", metric=metric, unit=unit, value=value)
                 if pid == 0x0C:
                     missing_rpm = missing_rpm + 1 if value is None else 0
@@ -294,14 +355,21 @@ def collect_obd(args, stop, drive):
                 return
             if drive.detecting and time.monotonic() < drive.deadline:
                 continue
-        while not stop.is_set() and not drive.wake.wait(0.25):
-            pass
-        if stop.wait(2):
-            return
+        # Discard movement from before the disconnect. Require two new moving fixes.
         with drive.lock:
-            if drive.output is None or drive.motion < 2:
+            drive.wake.clear()
+            drive.motion = 0
+        while not stop.is_set():
+            if not drive.wake.wait(0.25):
                 continue
-            drive.write("event", source="obd", event="reconnecting")
+            if stop.wait(2):
+                return
+            with drive.lock:
+                if drive.output is None or drive.motion < 2:
+                    drive.wake.clear()
+                    continue
+                drive.write("event", source="obd", event="reconnecting")
+                break
 
 
 def capture(args, output, stop):
@@ -349,7 +417,12 @@ def main():
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--obd-address", help="paired Bluetooth Classic device MAC address")
     parser.add_argument("--channel", type=int, help="RFCOMM Serial Port channel reported by sdptool")
+    parser.add_argument("--odometer-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.odometer_channel = None
+    if args.odometer_fd is not None:
+        args.odometer_channel = socket.socket(fileno=args.odometer_fd)
+        args.odometer_channel.setblocking(False)
     if args.mode_file and not args.obd_address:
         parser.error("Automatic mode detection requires a paired adapter")
     if args.auto_idle < 0 or args.poweroff_after < 0 or (args.poweroff_after and not args.auto_idle):
